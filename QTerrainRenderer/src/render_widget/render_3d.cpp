@@ -407,6 +407,8 @@ void RenderWidget::render_ui_render_3d()
     {
       changed |= ImGui::SliderAngle("Azimuth", &this->light_phi, -180.f, 180.f);
       changed |= ImGui::SliderAngle("Zenith", &this->light_theta, 0.f, 90.f);
+      changed |= ImGui::Checkbox("Sun color from elevation",
+                                 &this->sun_light_from_elevation);
       changed |= ImGui::Checkbox("Auto rotate", &this->auto_rotate_light);
 
       ImGui::Text("Shadow Map");

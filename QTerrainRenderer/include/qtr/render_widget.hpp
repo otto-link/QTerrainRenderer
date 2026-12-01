@@ -355,6 +355,9 @@ private:
   float shadow_strength = 0.9f;
   int   shadow_map_resolution = 1024; // see set_shadow_map_resolution
 
+  // Sun color and exposure follow light_theta, see sun_light() (off: white sun)
+  bool sun_light_from_elevation = false;
+
   // Ambient occlusion
   bool  add_ambiant_occlusion = true;
   float ambiant_occlusion_strength = 0.8f;

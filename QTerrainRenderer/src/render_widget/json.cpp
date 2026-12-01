@@ -49,6 +49,7 @@ void RenderWidget::json_from(nlohmann::json const &json)
   json_safe_get(json, "alpha_y", alpha_y);
   json_safe_get(json, "light_phi", light_phi);
   json_safe_get(json, "light_theta", light_theta);
+  json_safe_get(json, "sun_light_from_elevation", sun_light_from_elevation);
   json_safe_get(json, "light_distance", light_distance);
   json_safe_get(json, "keyboard_navigation_enabled", keyboard_navigation_enabled);
   int layout_val = static_cast<int>(keyboard_layout);
@@ -181,6 +182,7 @@ nlohmann::json RenderWidget::json_to() const
       {"alpha_y", alpha_y},
       {"light_phi", light_phi},
       {"light_theta", light_theta},
+      {"sun_light_from_elevation", sun_light_from_elevation},
       {"light_distance", light_distance},
       {"keyboard_navigation_enabled", keyboard_navigation_enabled},
       {"keyboard_layout", static_cast<int>(keyboard_layout)},

@@ -52,6 +52,7 @@ struct RenderWidgetSettingsTables
             {"apply_tonemap", &RenderWidget::apply_tonemap},
             {"auto_rotate_light", &RenderWidget::auto_rotate_light},
             {"bypass_shadow_map", &RenderWidget::bypass_shadow_map},
+            {"sun_light_from_elevation", &RenderWidget::sun_light_from_elevation},
             {"add_ambiant_occlusion", &RenderWidget::add_ambiant_occlusion},
             {"add_water_foam", &RenderWidget::add_water_foam},
             {"add_water_waves", &RenderWidget::add_water_waves},

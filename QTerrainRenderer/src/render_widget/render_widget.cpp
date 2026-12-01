@@ -639,6 +639,13 @@ void RenderWidget::set_common_uniforms(QOpenGLShaderProgram &shader,
   shader.setUniformValue("view_pos", toQVec(camera.position));
   shader.setUniformValue("light_pos", toQVec(light.position));
 
+  // a plain white sun unless the light is asked to follow the elevation: white
+  // and stopped down at noon, orange at the horizon
+  const SunLight sun = this->sun_light_from_elevation ? sun_light(this->light_theta)
+                                                      : SunLight();
+  shader.setUniformValue("sun_color", toQVec(sun.tint * sun.exposure));
+  shader.setUniformValue("sun_exposure", sun.exposure);
+
   // Screen & depth
   const float dpr = this->devicePixelRatioF();
   shader.setUniformValue("screen_size",

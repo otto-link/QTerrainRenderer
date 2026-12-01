@@ -40,6 +40,8 @@ uniform mat4 light_space_matrix;
 
 // --- Lighting
 uniform vec3  light_pos;
+uniform vec3  sun_color;    // direct light, tint x exposure (white: unchanged)
+uniform float sun_exposure; // exposure alone, for the sky's fill light (1: unchanged)
 uniform vec3  camera_pos;
 uniform vec3  view_pos;
 uniform float shininess;
@@ -444,11 +446,12 @@ void main()
 
   // apply shadow
   float diff_m = min(diff, 1.0 - shadow);
-  diff_m = 1.0 - shadow_strength +
-           shadow_strength * smoothstep(1.0 - shadow_strength, 1.0, diff_m);
+  float direct = shadow_strength * smoothstep(1.0 - shadow_strength, 1.0, diff_m);
 
-  vec3 diffuse = color * diff_m;
-  vec3 specular = spec_strength * spec * vec3(1.0);
+  // What reaches a surface directly carries the sun's color. What is left in its
+  // shadow is light from the sky, which only follows the exposure.
+  vec3 diffuse = color * ((1.0 - shadow_strength) * sun_exposure + direct * sun_color);
+  vec3 specular = spec_strength * spec * sun_color;
   vec3 ambient = 0.2 * color;
   vec3 result = ambient + diffuse + specular;
 
@@ -534,7 +537,7 @@ void main()
   if (add_atmospheric_scattering)
   {
     int   num_steps = 32;
-    vec3  light_color = vec3(1.0, 1.0, 1.0);
+    vec3  light_color = sun_color;
     float hg_g = 0.7;
 
     // Ray direction (from camera to fragment)
