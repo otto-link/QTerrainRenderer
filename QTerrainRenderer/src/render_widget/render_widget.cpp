@@ -1,12 +1,24 @@
 /* Copyright (c) 2025 Otto Link. Distributed under the terms of the GNU General Public
    License. The full license is in the file LICENSE, distributed with this software. */
+#include "qtr/profiling.hpp"
 #include "qtr/windows_patch.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <format>
 #include <stdexcept>
 
+#include "gpu_frame_profiler.hpp"
+
+#include <glm/gtc/constants.hpp>
+
+#include <QCoreApplication>
+#include <QFile>
 #include <QMessageBox>
 #include <QOpenGLFunctions>
+#include <QPointer>
 #include <QSurfaceFormat>
+#include <QThreadPool>
 
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -53,6 +65,9 @@ RenderWidget::RenderWidget(const std::string &_title, QWidget *parent)
                     this->need_update = false;
                   }
                 });
+  // precise: the default coarse timer snaps to the ~15.6 ms system tick on
+  // Windows, so a 16 ms interval regularly lands on 31 ms and halves the rate
+  this->frame_timer.setTimerType(Qt::PreciseTimer);
   this->frame_timer.start(16);
 
   // init.
@@ -74,6 +89,7 @@ RenderWidget::RenderWidget(const std::string &_title, QWidget *parent)
   this->sp_mesh_manager->add_instanced_mesh(keys::mesh::trees);
   this->sp_mesh_manager->add_instanced_mesh(keys::mesh::leaves);
   this->sp_mesh_manager->add_mesh(keys::mesh::skybox);
+  this->sp_mesh_manager->add_mesh(keys::mesh::void_grid);
 
   // configure default render parameters
   this->sp_mesh_manager->get_render_params(keys::mesh::plane)->base_color = glm::vec3(
@@ -86,6 +102,7 @@ RenderWidget::RenderWidget(const std::string &_title, QWidget *parent)
       1.0f);
   this->sp_mesh_manager->get_render_params(keys::mesh::water)->cast_shadow = false;
   this->sp_mesh_manager->get_render_params(keys::mesh::skybox)->cast_shadow = false;
+  this->sp_mesh_manager->get_render_params(keys::mesh::void_grid)->cast_shadow = false;
 
   // add placeholder for each texture
   const std::vector<std::string> tex_names = {keys::tex::albedo,
@@ -96,10 +113,21 @@ RenderWidget::RenderWidget(const std::string &_title, QWidget *parent)
                                               keys::tex::skybox};
   for (auto &s : tex_names)
     this->sp_texture_manager->add(s);
+
+  // after every default above is in place: hosts reset against these
+  this->capture_setting_defaults();
 }
 
 RenderWidget::~RenderWidget()
 {
+#ifdef QTR_ENABLE_TRACY
+  if (this->gpu_profiler)
+  {
+    this->makeCurrent();
+    this->gpu_profiler.reset();
+    this->doneCurrent();
+  }
+#endif
   if (this->context() && this->imgui_context)
   {
     // make THIS widget's GL context current before the ImGui backend
@@ -120,6 +148,7 @@ RenderWidget::~RenderWidget()
 void RenderWidget::clear()
 {
   qtr::Logger::log()->trace("RenderWidget::clear");
+  ++this->heightmap_request; // nothing built in the background is wanted now
 
   // nothing was created if GL init never completed, and the calls below would
   // run through unresolved 3.3-core function pointers
@@ -141,6 +170,14 @@ void RenderWidget::clear()
                  0.f,
                  2000.f * this->hmap_wx,
                  2000.f * this->hmap_wx);
+
+  // the "Void" background's grid, at the same level (it fades out by itself)
+  generate_plane(*this->sp_mesh_manager->get_mesh(keys::mesh::void_grid),
+                 0.f,
+                 -2e-3f,
+                 0.f,
+                 40.f * this->hmap_wx,
+                 40.f * this->hmap_wx);
 
   Mesh *skybox_mesh = this->sp_mesh_manager->get_mesh(keys::mesh::skybox);
   if (skybox_mesh)
@@ -176,6 +213,7 @@ Mesh &RenderWidget::get_water_mesh()
 
 void RenderWidget::initializeGL()
 {
+  QTR_PROFILE_ZONE("QTR::initializeGL");
   qtr::Logger::log()->trace("RenderWidget::initializeGL");
 
   this->makeCurrent();
@@ -294,6 +332,10 @@ void RenderWidget::initializeGL()
 
   this->sp_shader_manager->add_shader_from_code("skybox", skybox_vertex, skybox_frag);
 
+  this->sp_shader_manager->add_shader_from_code("void_grid",
+                                                void_grid_vertex,
+                                                void_grid_frag);
+
   // --- Meshes
 
   // keep the plane square, use hmap_wx for both directions
@@ -303,6 +345,14 @@ void RenderWidget::initializeGL()
                  0.f,
                  2000.f * this->hmap_wx,
                  2000.f * this->hmap_wx);
+
+  // the "Void" background's grid, at the same level (it fades out by itself)
+  generate_plane(*this->sp_mesh_manager->get_mesh(keys::mesh::void_grid),
+                 0.f,
+                 -2e-3f,
+                 0.f,
+                 40.f * this->hmap_wx,
+                 40.f * this->hmap_wx);
 
   // skybox unit cube
   generate_cube(*this->sp_mesh_manager->get_mesh(keys::mesh::skybox),
@@ -340,11 +390,14 @@ void RenderWidget::initializeGL()
 
   // shadow map texture and buffer
   {
-    int shadow_map_res = 1024; // 2048;
+    GLint max_size = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+    if (max_size > 0)
+      this->shadow_map_resolution = std::min(this->shadow_map_resolution, int(max_size));
 
     this->sp_texture_manager->add_depth_texture(keys::tex::shadow_map,
-                                                shadow_map_res,
-                                                shadow_map_res,
+                                                this->shadow_map_resolution,
+                                                this->shadow_map_resolution,
                                                 true);
 
     // create framebuffer for shadow depth
@@ -397,7 +450,42 @@ void RenderWidget::initializeGL()
   this->imgui_context = ImGui::CreateContext();
   ImGui::SetCurrentContext(this->imgui_context);
   ImGui::StyleColorsDark();
-  imgui_set_blender_style();
+  imgui_apply_style(this->ui_style);
+
+  // a smooth UI face for the orientation gizmo's labels (the default font is a
+  // pixel font); the default stays the first, so ImGui windows are unchanged
+  {
+    ImGuiIO &io = ImGui::GetIO();
+    io.Fonts->AddFontDefault();
+    for (const char *path : {"C:/Windows/Fonts/segoeuib.ttf",
+                             "C:/Windows/Fonts/segoeui.ttf",
+                             "/System/Library/Fonts/SFNS.ttf",
+                             "/System/Library/Fonts/Helvetica.ttc",
+                             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                             "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"})
+      if (QFile::exists(path))
+      {
+        this->gizmo_font = io.Fonts->AddFontFromFileTTF(path, 13.f);
+        if (this->gizmo_font)
+          break;
+      }
+  }
+
+#ifdef QTR_ENABLE_TRACY
+  this->gpu_profiler = std::make_unique<GpuFrameProfiler>(this->context(), this);
+  connect(this->context(),
+          &QOpenGLContext::aboutToBeDestroyed,
+          this,
+          [this, profile_context = this->context()]
+          {
+            if (this->context() != profile_context)
+              return;
+            this->makeCurrent();
+            this->gpu_profiler.reset();
+            this->doneCurrent();
+          });
+#endif
 
   // OpenGL3 backend
   ImGui_ImplOpenGL3_Init("#version 330");
@@ -405,6 +493,17 @@ void RenderWidget::initializeGL()
   this->doneCurrent();
 
   this->initial_gl_done = true;
+}
+
+void RenderWidget::set_ui_style(const UIStyle &style)
+{
+  this->ui_style = style;
+  if (this->imgui_context)
+  {
+    ImGui::SetCurrentContext(this->imgui_context);
+    imgui_apply_style(this->ui_style);
+    this->need_update = true;
+  }
 }
 
 void RenderWidget::reset_camera_position()
@@ -424,6 +523,9 @@ void RenderWidget::reset_camera_position()
 
 void RenderWidget::reset_mesh(const std::string &name)
 {
+  if (name == keys::mesh::hmap)
+    ++this->heightmap_request; // as for clear()
+
   this->makeCurrent();
   this->sp_mesh_manager->destroy(name);
   if (name == keys::mesh::hmap && this->sp_texture_manager->get(keys::tex::hmap))
@@ -434,6 +536,8 @@ void RenderWidget::reset_mesh(const std::string &name)
 
 void RenderWidget::reset_meshes()
 {
+  ++this->heightmap_request; // as for clear()
+
   this->makeCurrent();
   this->sp_mesh_manager->destroy_all();
   if (this->sp_texture_manager->get(keys::tex::hmap))
@@ -535,6 +639,13 @@ void RenderWidget::set_common_uniforms(QOpenGLShaderProgram &shader,
   shader.setUniformValue("view_pos", toQVec(camera.position));
   shader.setUniformValue("light_pos", toQVec(light.position));
 
+  // a plain white sun unless the light is asked to follow the elevation: white
+  // and stopped down at noon, orange at the horizon
+  const SunLight sun = this->sun_light_from_elevation ? sun_light(this->light_theta)
+                                                      : SunLight();
+  shader.setUniformValue("sun_color", toQVec(sun.tint * sun.exposure));
+  shader.setUniformValue("sun_exposure", sun.exposure);
+
   // Screen & depth
   const float dpr = this->devicePixelRatioF();
   shader.setUniformValue("screen_size",
@@ -593,6 +704,98 @@ void RenderWidget::set_heightmap_geometry(const std::vector<float> &data,
                                           int                       height,
                                           bool                      add_skirt)
 {
+  ++this->heightmap_request; // outdates one being built in the background
+  this->apply_heightmap_geometry(data, width, height, add_skirt, std::nullopt);
+}
+
+void RenderWidget::set_heightmap_geometry_async(std::vector<float> data,
+                                                int                width,
+                                                int                height,
+                                                bool               add_skirt)
+{
+  QTR_PROFILE_ZONE("QTR::set_heightmap_geometry_async");
+  qtr::Logger::log()->trace("RenderWidget::set_heightmap_geometry_async");
+
+  const int request = ++this->heightmap_request;
+  QTR_PROFILE_TEXT(std::format("renderer={} request={} shape={}x{}",
+                               reinterpret_cast<std::uintptr_t>(this),
+                               request,
+                               width,
+                               height));
+  this->set_aspect_ratio(static_cast<float>(width) / static_cast<float>(height));
+
+  // the mesh is built on a pool thread with the dimensions as they are now, and
+  // created on this thread, unless something else has been asked for meanwhile
+  QThreadPool::globalInstance()->start(
+      [self = QPointer<RenderWidget>(this),
+#ifdef QTR_ENABLE_TRACY
+       profile_owner = reinterpret_cast<std::uintptr_t>(this),
+#endif
+       request,
+       data = std::move(data),
+       width,
+       height,
+       add_skirt,
+       h0 = this->hmap_h0,
+       wx = this->hmap_wx,
+       h = this->hmap_h,
+       wy = this->hmap_wy]() mutable
+      {
+        QTR_PROFILE_ZONE("QTR::heightmap.worker");
+        QTR_PROFILE_TEXT(std::format("renderer={} request={} shape={}x{}",
+                                     profile_owner,
+                                     request,
+                                     width,
+                                     height));
+        auto sp_geometry = std::make_shared<HeightmapGeometry>(
+            build_heightmap_geometry(data,
+                                     width,
+                                     height,
+                                     0.f,
+                                     h0,
+                                     0.f,
+                                     wx,
+                                     h,
+                                     wy,
+                                     add_skirt));
+        auto sp_data = std::make_shared<std::vector<float>>(std::move(data));
+
+        QMetaObject::invokeMethod(
+            qApp,
+            [self,
+#ifdef QTR_ENABLE_TRACY
+             profile_owner,
+#endif
+             request,
+             sp_geometry,
+             sp_data,
+             width,
+             height,
+             add_skirt]()
+            {
+              QTR_PROFILE_ZONE("QTR::heightmap.deliver");
+              QTR_PROFILE_TEXT(std::format("renderer={} request={} accepted={}",
+                                           profile_owner,
+                                           request,
+                                           self && request == self->heightmap_request));
+              if (self && request == self->heightmap_request)
+                self->apply_heightmap_geometry(*sp_data,
+                                               width,
+                                               height,
+                                               add_skirt,
+                                               std::move(*sp_geometry));
+            },
+            Qt::QueuedConnection);
+      });
+}
+
+void RenderWidget::apply_heightmap_geometry(const std::vector<float>        &data,
+                                            int                              width,
+                                            int                              height,
+                                            bool                             add_skirt,
+                                            std::optional<HeightmapGeometry> geometry)
+{
+  QTR_PROFILE_ZONE("QTR::apply_heightmap_geometry");
   qtr::Logger::log()->trace("RenderWidget::set_heightmap_geometry");
 
   if (this->initial_gl_done)
@@ -601,20 +804,25 @@ void RenderWidget::set_heightmap_geometry(const std::vector<float> &data,
   const float aspect_ratio = static_cast<float>(width) / static_cast<float>(height);
   this->set_aspect_ratio(aspect_ratio);
 
-  generate_heightmap(*this->sp_mesh_manager->get_mesh(keys::mesh::hmap),
-                     data,
-                     width,
-                     height,
-                     0.f,
-                     this->hmap_h0,
-                     0.f,
-                     this->hmap_wx,
-                     this->hmap_h,
-                     this->hmap_wy,
-                     add_skirt,
-                     /* add_level */ 0.f,
-                     /* exclude_below */ -FLT_MAX,
-                     &this->hmap_hmin);
+  // built in the background, or here
+  if (!geometry)
+    geometry = build_heightmap_geometry(data,
+                                        width,
+                                        height,
+                                        0.f,
+                                        this->hmap_h0,
+                                        0.f,
+                                        this->hmap_wx,
+                                        this->hmap_h,
+                                        this->hmap_wy,
+                                        add_skirt);
+
+  this->hmap_hmin = geometry->hmin;
+  this->sp_mesh_manager->get_mesh(keys::mesh::hmap)
+      ->create(std::move(geometry->vertices),
+               std::move(geometry->indices),
+               /* store_cpu_copy */ true,
+               std::move(geometry->vertex_map));
 
   // regenerate plane (keep the plane square, use hmap_wx for both
   // directions)
@@ -624,6 +832,14 @@ void RenderWidget::set_heightmap_geometry(const std::vector<float> &data,
                  0.f,
                  2000.f * this->hmap_wx,
                  2000.f * this->hmap_wx);
+
+  // the "Void" background's grid: at the terrain's lowest point
+  generate_plane(*this->sp_mesh_manager->get_mesh(keys::mesh::void_grid),
+                 0.f,
+                 this->hmap_hmin * this->hmap_h - 2e-3f,
+                 0.f,
+                 40.f * this->hmap_wx,
+                 40.f * this->hmap_wx);
 
   this->current_width = width;
   this->current_height = height;
@@ -669,6 +885,7 @@ void RenderWidget::set_instanced_mesh(const std::string               &name,
 void RenderWidget::set_render_type(const RenderType &new_render_type)
 {
   this->render_type = new_render_type;
+  this->need_update = true;
 }
 
 void RenderWidget::set_mesh_visible(const std::string &name, bool visible)
@@ -742,10 +959,20 @@ void RenderWidget::setup_gl_state()
              0,
              static_cast<GLsizei>(this->width() * dpr),
              static_cast<GLsizei>(this->height() * dpr));
-  glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+  // the "Void" background is black; everything else keeps the dark grey
+  const float clear = (this->render_type == RenderType::RENDER_3D &&
+                       this->void_background())
+                          ? 0.f
+                          : 0.1f;
+  glClearColor(clear, clear, clear, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  // Blend translucent surfaces into the opaque scene without making the
+  // widget itself translucent when Qt composites its framebuffer.
+  glBlendFuncSeparate(GL_SRC_ALPHA,
+                      GL_ONE_MINUS_SRC_ALPHA,
+                      GL_ONE,
+                      GL_ONE_MINUS_SRC_ALPHA);
   glEnable(GL_BLEND);
   glEnable(GL_DEPTH_TEST);
   glDisable(GL_CULL_FACE);
@@ -785,7 +1012,10 @@ void RenderWidget::update_light()
 
   if (this->auto_rotate_light)
   {
+    // kept in [-pi, pi]: hosts show it as an azimuth, not an ever-growing angle
     this->light_phi += 0.5f * this->dt;
+    if (this->light_phi > glm::pi<float>())
+      this->light_phi -= glm::two_pi<float>();
     this->need_update = true;
   }
 }
@@ -852,6 +1082,46 @@ void RenderWidget::set_show_orientation_gizmo(bool show)
 {
   this->show_orientation_gizmo = show;
   this->need_update = true;
+}
+
+void RenderWidget::set_shadow_map_resolution(int resolution)
+{
+  resolution = std::clamp(resolution, 256, 8192);
+
+  if (!this->initial_gl_done)
+  {
+    // initializeGL creates the shadow map at this size
+    this->shadow_map_resolution = resolution;
+    return;
+  }
+
+  this->makeCurrent();
+
+  GLint max_size = 0;
+  glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+  if (max_size > 0)
+    resolution = std::min(resolution, int(max_size));
+
+  Texture *p_tex = this->sp_texture_manager->get(keys::tex::shadow_map);
+  if (p_tex && resolution != p_tex->get_width())
+  {
+    qtr::Logger::log()->trace("RenderWidget::set_shadow_map_resolution: {}", resolution);
+
+    // a new depth texture (new GL id), reattached to the shadow framebuffer
+    p_tex->generate_depth_texture(resolution, resolution, true);
+    glBindFramebuffer(GL_FRAMEBUFFER, this->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,
+                           GL_DEPTH_ATTACHMENT,
+                           GL_TEXTURE_2D,
+                           p_tex->get_id(),
+                           0);
+    glBindFramebuffer(GL_FRAMEBUFFER, this->defaultFramebufferObject());
+  }
+
+  this->doneCurrent();
+
+  this->shadow_map_resolution = resolution;
+  this->settings_changed();
 }
 
 void RenderWidget::set_keyboard_navigation_enabled(bool enabled)

@@ -22,8 +22,9 @@ add_custom_command(
   COMMAND
     ${CMAKE_COMMAND} -DSHADERS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/shaders
     -DOUTPUT_FILE=${EMBEDDED_SHADERS_CPP} -P
-    ${CMAKE_SOURCE_DIR}/cmake/embed_shaders.cmake
-  DEPENDS ${QTR_SHADER_FILES} ${CMAKE_SOURCE_DIR}/cmake/embed_shaders.cmake
+    ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/embed_shaders.cmake
+  DEPENDS ${QTR_SHADER_FILES}
+          ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/embed_shaders.cmake
   COMMENT "Generating embedded shaders source"
   VERBATIM)
 
@@ -32,6 +33,12 @@ add_library(${PROJECT_NAME} STATIC ${QTR_SOURCES} ${QTR_HEADERS}
 add_library(${PROJECT_NAME}::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_20)
+
+if(QTR_ENABLE_TRACY)
+  find_package(Tracy CONFIG REQUIRED)
+  target_link_libraries(${PROJECT_NAME} PUBLIC Tracy::TracyClient)
+  target_compile_definitions(${PROJECT_NAME} PUBLIC QTR_ENABLE_TRACY)
+endif()
 
 target_include_directories(
   ${PROJECT_NAME} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -12,6 +12,29 @@ namespace qtr
 
 void generate_cube(Mesh &mesh, float x, float y, float z, float lx, float ly, float lz);
 
+// What generate_heightmap() computes before it creates the mesh: CPU only, so
+// it can be built on another thread than the one owning the GL context.
+struct HeightmapGeometry
+{
+  std::vector<Vertex> vertices;
+  std::vector<uint>   indices;
+  std::vector<int>    vertex_map;
+  float               hmin = 0.f;
+};
+
+HeightmapGeometry build_heightmap_geometry(const std::vector<float> &data,
+                                           int                       width,
+                                           int                       height,
+                                           float                     x,
+                                           float                     y,
+                                           float                     z,
+                                           float                     lx,
+                                           float                     ly,
+                                           float                     lz,
+                                           bool                      add_skirt = false,
+                                           float                     add_level = 0.f,
+                                           float exclude_below = -FLT_MAX);
+
 void generate_heightmap(Mesh                     &mesh,
                         const std::vector<float> &data,
                         int                       width,
@@ -94,13 +117,17 @@ void set_rocks(RenderWidget             &renderer,
                const std::vector<float> &x,
                const std::vector<float> &y,
                const std::vector<float> &h,
-               const std::vector<float> &radius);
+               const std::vector<float> &radius,
+               const glm::vec3          &color = glm::vec3(0.25f, 0.25f, 0.25f));
 
 void set_trees(RenderWidget             &renderer,
                const std::vector<float> &x,
                const std::vector<float> &y,
                const std::vector<float> &h,
-               const std::vector<float> &radius);
+               const std::vector<float> &radius,
+               const glm::vec3          &color = glm::vec3(104.f / 255.f,
+                                                  159.f / 255.f,
+                                                  56.f / 255.f));
 
 void set_leaves(RenderWidget             &renderer,
                 const std::vector<float> &x,

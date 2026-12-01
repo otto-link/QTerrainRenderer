@@ -2,6 +2,7 @@
    License. The full license is in the file LICENSE, distributed with this software. */
 #include "qtr/mesh.hpp"
 #include "qtr/logger.hpp"
+#include "qtr/profiling.hpp"
 
 namespace qtr
 {
@@ -54,6 +55,7 @@ void Mesh::create(std::vector<Vertex> vertices_in,
                   bool                store_cpu_copy,
                   std::vector<int>    vertex_map_in)
 {
+  QTR_PROFILE_ZONE("QTR::mesh.upload");
   bool ok = this->initializeOpenGLFunctions();
   this->destroy();
 

@@ -9,13 +9,17 @@
 #include <backends/imgui_impl_opengl3.h>
 #include <imgui.h>
 
+#include "gpu_frame_profiler.hpp"
 #include "qtr/config.hpp"
 #include "qtr/imgui_widgets.hpp"
 #include "qtr/logger.hpp"
 #include "qtr/mesh.hpp"
 #include "qtr/primitives.hpp"
+#include "qtr/profiling.hpp"
 #include "qtr/render_widget.hpp"
 #include "qtr/utils.hpp"
+#include <cstdint>
+#include <string>
 
 namespace qtr
 {
@@ -28,9 +32,16 @@ void RenderWidget::paintGL()
   if (QOpenGLContext::currentContext() != this->context())
     this->makeCurrent();
 
+  QTR_PROFILE_ZONE("QTR::paintGL");
+  QTR_PROFILE_TEXT("renderer=" + std::to_string(reinterpret_cast<std::uintptr_t>(this)));
+
   this->update_time();
   this->update_light();
   this->update_camera();
+
+#ifdef QTR_ENABLE_TRACY
+  GpuFrameScope gpu_frame(this->gpu_profiler.get());
+#endif
 
   // scene and UI
   switch (this->render_type)
